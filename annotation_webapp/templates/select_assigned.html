@@ -1,0 +1,85 @@
+{% extends "base.html" %}
+
+{% block title %}My Assignments - ASR Annotation Tool{% endblock %}
+
+{% block extra_css %}<link rel="stylesheet" href="{{ url_for('static', filename='css/select_cards.css') }}">{% endblock %}
+
+{% block content %}
+<div class="container">
+    <div class="select-model-header">
+        <div class="header-content">
+            <h1>📊 Your Assigned Sessions</h1>
+            <p class="subtitle">Only the sessions an administrator has assigned to you are shown here</p>
+            <div class="annotator-info">
+                <span class="badge badge-annotator">👤 {{ session.get('annotator_name', 'Annotator') }}</span>
+            </div>
+        </div>
+    </div>
+
+    {% if models %}
+    <div class="models-grid">
+        {% for model in models %}
+        <div class="model-card">
+            <div class="card-header">
+                <div class="header-left">
+                    <h3 class="model-title">{{ model.display_name }}</h3>
+                    
+                </div>
+            </div>
+            <div class="card-body">
+                <div class="stats-row">
+                    <div class="stat-box total"><div class="stat-icon">📄</div><div class="stat-content">
+                        <div class="stat-label">Your Sessions</div><div class="stat-value">{{ model.total_utterances }}</div></div></div>
+                    <div class="stat-box annotated"><div class="stat-icon">✅</div><div class="stat-content">
+                        <div class="stat-label">Your Annotations</div><div class="stat-value text-primary">{{ model.user_annotations }}</div></div></div>
+                </div>
+                {% set progress_pct = ((model.done_errors / model.total_errors * 100)|int if model.total_errors else 0) %}
+                <div class="progress-section">
+                    <div class="progress-info"><span class="progress-label">Progress</span><span class="progress-percentage">{{ progress_pct }}%</span></div>
+                    <div class="progress-bar-container"><div class="progress-bar-fill" style="width: {{ progress_pct }}%"></div></div>
+                    <div class="progress-details"><small>{{ model.done_errors }} of {{ model.total_errors }} errors annotated</small></div>
+                </div>
+                <div class="card-actions">
+                    <a href="{{ url_for('annotate', model_name=model.alias) }}" class="btn btn-primary btn-block">
+                        <span class="btn-icon">▶️</span> {{ 'Resume Annotating' if model.user_annotations > 0 else 'Start Annotating' }}
+                    </a>
+                </div>
+            </div>
+        </div>
+        {% endfor %}
+    </div>
+
+    <div class="info-section">
+        <div class="info-box">
+            <h4>Your sessions</h4>
+            <table style="width:100%;border-collapse:collapse;font-size:14px">
+                <thead><tr style="text-align:left;color:#555;font-size:12px;text-transform:uppercase">
+                    <th style="padding:6px">Region</th><th style="padding:6px">Session</th>
+                    {% for m in models %}<th style="padding:6px">{{ m.display_name }}</th>{% endfor %}
+                </tr></thead>
+                <tbody>
+                {% for s in sessions %}
+                <tr style="border-top:1px solid #eee">
+                    <td style="padding:6px">{{ s.region }}</td>
+                    <td style="padding:6px" title="{{ s.utterance_id }}">{{ s.utterance_id[:30] }}</td>
+                    {% for m in models %}
+                    {% set d = s.models.get(m.name) %}
+                    <td style="padding:6px">
+                        {% if d %}{% if d.required and d.done >= d.required %}✅ done{% elif d.done %}🔄 {{ d.done }}/{{ d.required }}{% else %}⭕ {{ d.required }} errors{% endif %}{% else %}<span style="color:#aaa">—</span>{% endif %}
+                    </td>
+                    {% endfor %}
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {% else %}
+    <div class="empty-state">
+        <div class="empty-icon">📭</div>
+        <h3>No sessions assigned yet</h3>
+        <p>An administrator will assign sessions to you. Check back soon.</p>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}

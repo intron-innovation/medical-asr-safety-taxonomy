@@ -150,3 +150,30 @@ class AnnotationProgress(db.Model):
             'completedUtterances': self.completed_utterances or [],
             'lastAccessed': self.last_accessed.isoformat() if self.last_accessed else None
         }
+
+
+class SessionPool(db.Model):
+    """Which sessions an admin may assign in the dated full-scale round (released) and which are held back."""
+    __tablename__ = 'session_pool'
+
+    utterance_id = db.Column(db.String(200), primary_key=True)
+    region = db.Column(db.String(20), nullable=False, index=True)
+    source = db.Column(db.String(50))
+    released = db.Column(db.Boolean, default=False, nullable=False)
+    reason = db.Column(db.String(100))
+
+
+class Assignment(db.Model):
+    """An admin's decision that one annotator annotates one session under one model."""
+    __tablename__ = 'assignments'
+
+    id = db.Column(db.Integer, primary_key=True)
+    annotator_id = db.Column(db.String(50), db.ForeignKey('annotators.annotator_id'), nullable=False, index=True)
+    model_name = db.Column(db.String(50), nullable=False, index=True)
+    utterance_id = db.Column(db.String(200), nullable=False, index=True)
+    assigned_by = db.Column(db.String(50))
+    assigned_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        db.UniqueConstraint('annotator_id', 'model_name', 'utterance_id', name='uix_assignment'),
+    )

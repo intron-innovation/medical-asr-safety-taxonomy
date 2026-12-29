@@ -6,11 +6,11 @@ from datetime import datetime
 from pathlib import Path
 from functools import wraps
 
-from flask import Flask, render_template, request, jsonify, session, redirect, url_for, flash, send_file
+from flask import has_request_context, Flask, render_template, request, jsonify, session, redirect, url_for, flash, send_file
 from sqlalchemy.orm.attributes import flag_modified
 from werkzeug.utils import secure_filename
 
-from models import db, Annotator, Annotation, AnnotationData, AnnotationProgress
+from models import db, Annotator, Annotation, AnnotationData, AnnotationProgress, SessionPool, Assignment
 from config import config
 from error_extractor import ErrorExtractor
 
@@ -22,7 +22,34 @@ MODEL_DISPLAY_NAMES = {
     'gemma3n_iaa3': 'Gemma 3n E4B',
     'qwen3_iaa4': 'Qwen3 ASR',
     'gemma3n_iaa4': 'Gemma 3n E4B',
+    'qwen3_20261228': 'Qwen3 ASR',
+    'gemma3n_20261228': 'Gemma 3n E4B',
 }
+
+# Full-scale round: the sessions each annotator sees are chosen by an admin (Admin > Assign Sessions).
+# These models hold all 120 sessions; an annotator only ever sees the ones assigned to them.
+ASSIGNED_BATCH = '20261228'
+ASSIGNED_MODELS = [f'qwen3_{ASSIGNED_BATCH}', f'gemma3n_{ASSIGNED_BATCH}']
+
+import hashlib
+import re as _re
+
+
+def model_alias_map(annotator_id):
+    """Blinded labels for the assigned models. The A/B order differs by annotator, so one
+    label does not always mean the same model across annotators."""
+    flip = int(hashlib.sha1(str(annotator_id).encode()).hexdigest(), 16) % 2
+    order = ASSIGNED_MODELS[::-1] if flip else list(ASSIGNED_MODELS)
+    return {m: {'alias': f'model-{chr(97 + i)}', 'label': f'Model {chr(65 + i)}'} for i, m in enumerate(order)}
+
+
+def real_model_name(name, annotator_id):
+    for m, v in model_alias_map(annotator_id).items():
+        if v['alias'] == name:
+            return m
+    return name
+
+REGIONS = ['UK', 'US', 'Africa']
 
 # Inter-annotator agreement subsets, hidden from /select_model. Each holds only the
 # IAA sessions of one round, cut from qwen3_fixed and gemma3n - the best and worst
@@ -55,6 +82,9 @@ def get_available_models(app):
     return sorted(models, key=lambda x: x['name'])
 
 
+_DISK_COUNT_CACHE = {}
+
+
 def ensure_model_loaded(app, model_name):
     """Load any sessions present in the model's JSON but missing from the database.
 
@@ -67,12 +97,20 @@ def ensure_model_loaded(app, model_name):
     in_db = AnnotationData.query.filter_by(model_name=model_name).count()
     on_disk = in_db
     if json_file.exists():
-        try:
-            with open(json_file) as fh:
-                on_disk = len(json.load(fh))
-        except (ValueError, OSError):
-            app.logger.exception('could not read %s', json_file)
-            on_disk = in_db
+        # Parsing the whole JSON on every request is the big memory cost, so the
+        # session count is cached per process and only re-read when the file changes.
+        mtime = json_file.stat().st_mtime
+        cached = _DISK_COUNT_CACHE.get(model_name)
+        if cached and cached[0] == mtime:
+            on_disk = cached[1]
+        else:
+            try:
+                with open(json_file) as fh:
+                    on_disk = len(json.load(fh))
+                _DISK_COUNT_CACHE[model_name] = (mtime, on_disk)
+            except (ValueError, OSError):
+                app.logger.exception('could not read %s', json_file)
+                on_disk = in_db
     if in_db != on_disk:
         return load_model_data(app, model_name)
     return None
@@ -149,7 +187,14 @@ def _has_audio_file(app, audio_file_rel):
         return False
 
 
-def get_visible_utterances(app, model_name):
+def assigned_utterance_ids(model_name, annotator_id):
+    """Session ids an admin has assigned to this annotator for this model, among released sessions."""
+    released = {p.utterance_id for p in SessionPool.query.filter_by(released=True)}
+    mine = {a.utterance_id for a in Assignment.query.filter_by(model_name=model_name, annotator_id=annotator_id)}
+    return mine & released
+
+
+def get_visible_utterances(app, model_name, annotator_id=None):
     """Utterances for a model that are ready to annotate (audio present on disk).
 
     Restricts the front end to the curated subset of sessions that already
@@ -157,7 +202,15 @@ def get_visible_utterances(app, model_name):
     their audio is added, so the annotator-facing list never shows a session
     with no player to listen along with.
     """
-    utterances = AnnotationData.query.filter_by(model_name=model_name).order_by(AnnotationData.id).all()
+    q = AnnotationData.query.filter_by(model_name=model_name)
+    if model_name in ASSIGNED_MODELS:
+        # Filter in SQL so only this annotator's few sessions are pulled into memory.
+        who = annotator_id or (session.get('annotator_id') if has_request_context() else None)
+        allowed = assigned_utterance_ids(model_name, who) if who else set()
+        if not allowed:
+            return []
+        q = q.filter(AnnotationData.utterance_id.in_(allowed))
+    utterances = q.order_by(AnnotationData.id).all()
     return [u for u in utterances if _has_audio_file(app, (u.extra_data or {}).get('audio_file', ''))]
 
 
@@ -198,6 +251,17 @@ def load_annotators(app):
         db.session.commit()
     except Exception as e:
         print(f"Error loading annotators: {e}")
+
+
+def load_session_pool(app):
+    """Fill the session pool from data/assignment_pool_<batch>.json the first time (never overwrites admin changes)."""
+    pool_file = app.config['ANNOTATION_DATA_DIR'].parent / f'assignment_pool_{ASSIGNED_BATCH}.json'
+    if not pool_file.exists() or SessionPool.query.count():
+        return
+    for s in json.loads(pool_file.read_text())['sessions']:
+        db.session.add(SessionPool(utterance_id=s['utterance_id'], region=s['region'], source=s.get('source'),
+                                   released=bool(s['released']), reason=s.get('reason')))
+    db.session.commit()
 
 
 def ensure_schema_upgrades(app):
@@ -244,6 +308,7 @@ def create_app(config_name='development'):
     
     with app.app_context():
         load_annotators(app)
+        load_session_pool(app)
     
     return app
 
@@ -340,7 +405,7 @@ def annotator_progress(app, model_name, annotator_id):
     """
     required = {
         e['error_id']
-        for utt in get_visible_utterances(app, model_name)
+        for utt in get_visible_utterances(app, model_name, annotator_id)
         for e in (utt.extra_data or {}).get('errors', [])
         if e.get('is_medical')
     }
@@ -350,11 +415,54 @@ def annotator_progress(app, model_name, annotator_id):
     return len(required), len(done)
 
 
+def session_rows_for(annotator_id):
+    """One row per session assigned to this annotator: region and, per model, medical errors done / required."""
+    pool = {p.utterance_id: p for p in SessionPool.query.all()}
+    rows = {}
+    for model in ASSIGNED_MODELS:
+        ensure_model_loaded(app, model)
+        done_ids = {a.error_id for a in Annotation.query.filter_by(annotator_id=annotator_id, model_name=model)}
+        for utt in get_visible_utterances(app, model, annotator_id):
+            req = [e['error_id'] for e in (utt.extra_data or {}).get('errors', []) if e.get('is_medical')]
+            row = rows.setdefault(utt.utterance_id, {'utterance_id': utt.utterance_id,
+                                                     'region': pool[utt.utterance_id].region if utt.utterance_id in pool else '',
+                                                     'models': {}})
+            row['models'][model] = {'required': len(req), 'done': len(done_ids & set(req))}
+    return sorted(rows.values(), key=lambda r: (r['region'], r['utterance_id']))
+
+
+
+@app.before_request
+def _resolve_blinded_model():
+    va = request.view_args or {}
+    if 'annotator_id' in session and _re.fullmatch(r'model-[a-z]', va.get('model_name', '') or ''):
+        va['model_name'] = real_model_name(va['model_name'], session['annotator_id'])
+
+
 @app.route('/select_model')
 @login_required
 def select_model():
-    """Model selection page. Subset models live on /annotate_subset instead."""
-    models = [m for m in get_available_models(app) if m['name'] not in SUBSET_MODELS]
+    """Annotator home: only the models and sessions an admin has assigned to this annotator."""
+    me = session['annotator_id']
+    models = []
+    for name in ASSIGNED_MODELS:
+        ensure_model_loaded(app, name)
+        total = len(get_visible_utterances(app, name, me))
+        total_errors, done_errors = annotator_progress(app, name, me)
+        al = model_alias_map(me)[name]
+        models.append({'name': name, 'alias': al['alias'], 'display_name': al['label'], 'total_utterances': total,
+                       'user_annotations': Annotation.query.filter_by(annotator_id=me, model_name=name).count(),
+                       'total_errors': total_errors, 'done_errors': done_errors, 'loaded': total > 0})
+    models = sorted((m for m in models if m['total_utterances'] > 0), key=lambda m: m['display_name'])
+    return render_template('select_assigned.html', models=models, sessions=session_rows_for(me),
+                           model_labels={})
+
+
+@app.route('/select_model_full')
+@login_required
+def select_model_full():
+    """The earlier page: every full-corpus model, no assignment. Kept as a backup. Subset and assigned models are not listed."""
+    models = [m for m in get_available_models(app) if m['name'] not in SUBSET_MODELS and m['name'] not in ASSIGNED_MODELS]
 
     # Get stats for each model
     for model in models:
@@ -401,6 +509,28 @@ def annotate_subset():
 # ADMIN
 # ============================================================================
 
+def _assigned_overview_row(model, annotators):
+    """Progress for an assigned model: each annotator is measured against only the sessions assigned to them."""
+    ensure_model_loaded(app, model['name'])
+    rows, grand_sessions, grand_errors = [], 0, 0
+    for annotator in annotators:
+        utts = get_visible_utterances(app, model['name'], annotator.annotator_id)
+        if not utts:
+            continue
+        per_session = {u.utterance_id: [e['error_id'] for e in (u.extra_data or {}).get('errors', []) if e.get('is_medical')] for u in utts}
+        required = {eid for ids in per_session.values() for eid in ids}
+        anns = Annotation.query.filter_by(annotator_id=annotator.annotator_id, model_name=model['name']).all()
+        done = {a.error_id for a in anns}
+        grand_sessions += len(utts); grand_errors += len(required)
+        rows.append({'annotator_id': annotator.annotator_id, 'name': annotator.name, 'is_active': annotator.is_active,
+                     'total_annotations': len(anns),
+                     'sessions_complete': sum(all(e in done for e in ids) for ids in per_session.values()),
+                     'sessions_total': len(utts),
+                     'progress_pct': round(len(done & required) / len(required) * 100, 1) if required else 0})
+    return {'name': model['name'], 'display_name': model['display_name'] + ' (assigned)', 'total_sessions': grand_sessions,
+            'total_errors': grand_errors, 'annotators': rows}
+
+
 def compute_progress_overview():
     """Build a per-model, per-annotator progress summary for the admin dashboard.
 
@@ -413,6 +543,9 @@ def compute_progress_overview():
     overview = []
     
     for model in models:
+        if model['name'] in ASSIGNED_MODELS:
+            overview.append(_assigned_overview_row(model, annotators))
+            continue
         utterances = get_visible_utterances(app, model['name'])
         session_error_ids = {}
         total_errors = 0
@@ -534,6 +667,129 @@ def admin_annotators():
     return render_template('admin_annotators.html', annotators=annotators)
 
 
+def _assign_pool_view():
+    """Everything the Assign page needs: one row per pool session with its assignments and medical-error counts."""
+    for m in ASSIGNED_MODELS:
+        ensure_model_loaded(app, m)
+    pool = SessionPool.query.order_by(SessionPool.region, SessionPool.utterance_id).all()
+    assigned = {}
+    for a in Assignment.query.all():
+        assigned.setdefault((a.utterance_id, a.model_name), []).append(a.annotator_id)
+    rated = {(a.utterance_id, a.model_name) for a in db.session.query(Annotation.utterance_id, Annotation.model_name).distinct()}
+    med = {}
+    for u in AnnotationData.query.filter(AnnotationData.model_name.in_(ASSIGNED_MODELS)):
+        med[(u.utterance_id, u.model_name)] = sum(1 for e in (u.extra_data or {}).get('errors', []) if e.get('is_medical'))
+        med[('audio', u.utterance_id)] = _has_audio_file(app, (u.extra_data or {}).get('audio_file', ''))
+    rows = []
+    for p in pool:
+        rows.append({'utterance_id': p.utterance_id, 'region': p.region, 'released': p.released, 'reason': p.reason,
+                     'audio': med.get(('audio', p.utterance_id), False),
+                     'models': {m: {'assigned': assigned.get((p.utterance_id, m), []), 'medical': med.get((p.utterance_id, m), 0),
+                                    'has_ratings': (p.utterance_id, m) in rated} for m in ASSIGNED_MODELS}})
+    return rows
+
+
+@app.route('/admin/assign', methods=['GET', 'POST'])
+@admin_required
+def admin_assign():
+    """Assign sessions (with their models) to annotators, and release or hold back sessions in the pool."""
+    if request.method == 'POST':
+        action = request.form.get('action')
+        models = [m for m in request.form.getlist('models') if m in ASSIGNED_MODELS] or list(ASSIGNED_MODELS)
+        target = request.form.get('annotatorId', '')
+        allow_overlap = request.form.get('allowOverlap') == 'on'
+        picked = request.form.getlist('sessions')
+        who = Annotator.query.filter_by(annotator_id=target).first() if target else None
+
+        def assign(ids, annotator, note_label):
+            made, skipped = 0, []
+            for uid in ids:
+                for m in models:
+                    if Assignment.query.filter_by(annotator_id=annotator.annotator_id, model_name=m, utterance_id=uid).first():
+                        continue
+                    other = Assignment.query.filter_by(model_name=m, utterance_id=uid).first()
+                    if other and not allow_overlap:
+                        skipped.append(f'{uid[:18]} ({m.split("_")[0]}) is with {other.annotator_id}')
+                        continue
+                    db.session.add(Assignment(annotator_id=annotator.annotator_id, model_name=m, utterance_id=uid,
+                                              assigned_by=session['annotator_id']))
+                    made += 1
+            db.session.commit()
+            flash(f'{note_label}: {made} assignment(s) made for {annotator.name}.' + (f' Skipped, already assigned: {"; ".join(skipped[:5])}{"…" if len(skipped) > 5 else ""}' if skipped else ''),
+                  'success' if made else 'error')
+
+        if action in ('assign_selected', 'assign_random') and not who:
+            flash('Choose an annotator first.', 'error')
+        elif action == 'assign_selected':
+            released = {p.utterance_id for p in SessionPool.query.filter_by(released=True)}
+            assign([u for u in picked if u in released], who, 'Assigned selected sessions')
+        elif action == 'assign_random':
+            region = request.form.get('region')
+            try:
+                n = max(1, int(request.form.get('count', '0')))
+            except ValueError:
+                n = 0
+            taken = {(a.utterance_id, a.model_name) for a in Assignment.query.all()}
+            free = [p.utterance_id for p in SessionPool.query.filter_by(released=True, region=region)
+                    if allow_overlap or not any((p.utterance_id, m) in taken for m in models)]
+            import random as _random
+            chosen = _random.sample(free, min(n, len(free)))
+            if not chosen:
+                flash(f'No unassigned released {region} sessions left.', 'error')
+            else:
+                assign(chosen, who, f'Random {region}: {len(chosen)} session(s)')
+        elif action == 'unassign_selected':
+            removed, kept = 0, 0
+            for uid in picked:
+                for m in models:
+                    for a in Assignment.query.filter_by(model_name=m, utterance_id=uid).all():
+                        has = Annotation.query.filter_by(annotator_id=a.annotator_id, model_name=m, utterance_id=uid).first()
+                        if has and request.form.get('force') != 'on':
+                            kept += 1
+                        else:
+                            db.session.delete(a); removed += 1
+            db.session.commit()
+            flash(f'Removed {removed} assignment(s).' + (f' {kept} kept because ratings already exist (tick "even if rated" to remove; the ratings themselves are never deleted).' if kept else ''),
+                  'success' if removed else 'error')
+        elif action in ('release_selected', 'hold_selected'):
+            on = action == 'release_selected'
+            for p in SessionPool.query.filter(SessionPool.utterance_id.in_(picked)):
+                p.released = on
+                p.reason = 'released' if on else 'held back by admin'
+            db.session.commit()
+            flash(f'{len(picked)} session(s) {"released" if on else "held back"}.', 'success')
+        elif action == 'release_random':
+            region = request.form.get('region')
+            try:
+                n = max(1, int(request.form.get('count', '0')))
+            except ValueError:
+                n = 0
+            import random as _random
+            held = [p for p in SessionPool.query.filter_by(released=False, region=region) if (p.reason or '').startswith('held')]
+            chosen = _random.sample(held, min(n, len(held)))
+            for p in chosen:
+                p.released = True; p.reason = 'released'
+            db.session.commit()
+            flash(f'Released {len(chosen)} more {region} session(s).' if chosen else f'No held-back {region} sessions to release.', 'success' if chosen else 'error')
+        return redirect(url_for('admin_assign', region=request.args.get('region', '')))
+
+    rows = _assign_pool_view()
+    region_filter = request.args.get('region', '')
+    summary = []
+    for reg in REGIONS:
+        rr = [r for r in rows if r['region'] == reg]
+        released = [r for r in rr if r['released']]
+        summary.append({'region': reg, 'sessions': len(rr), 'released': len(released),
+                        'unassigned': sum(1 for r in released if not any(r['models'][m]['assigned'] for m in ASSIGNED_MODELS)),
+                        'held': sum(1 for r in rr if not r['released'] and (r['reason'] or '').startswith('held')),
+                        'earlier': sum(1 for r in rr if not r['released'] and (r['reason'] or '').startswith('already'))})
+    load_by_annotator = {x.annotator_id: {'sessions': len({r.utterance_id for r in Assignment.query.filter_by(annotator_id=x.annotator_id)})} for x in Annotator.query.all()}
+    return render_template('admin_assign.html', rows=[r for r in rows if not region_filter or r['region'] == region_filter],
+                           summary=summary, annotators=Annotator.query.filter_by(is_active=True).order_by(Annotator.name).all(),
+                           models=ASSIGNED_MODELS, labels={m: MODEL_DISPLAY_NAMES.get(m, m) for m in ASSIGNED_MODELS},
+                           regions=REGIONS, region_filter=region_filter, load=load_by_annotator)
+
+
 @app.route('/admin/annotations')
 @admin_required
 def admin_annotations():
@@ -589,6 +845,9 @@ def admin_export():
 @login_required
 def annotate(model_name):
     """Annotation interface for specific model."""
+    if model_name in ASSIGNED_MODELS and not assigned_utterance_ids(model_name, session['annotator_id']):
+        flash('No sessions are assigned to you for this model yet.', 'error')
+        return redirect(url_for('select_model'))
     # Auto-load model data if not already loaded
     loaded = ensure_model_loaded(app, model_name)
     if loaded is not None:
@@ -596,7 +855,8 @@ def annotate(model_name):
         if status != 200:
             flash(f'Error loading model data: {result.get("error")}', 'error')
             return redirect(url_for('select_model'))
-        flash(f'Loaded {result["loaded"]} utterances for {model_name}', 'success')
+        if model_name not in ASSIGNED_MODELS:
+            flash(f'Loaded {result["loaded"]} utterances for {model_name}', 'success')
     
     # Get or create annotation progress for this model
     progress = AnnotationProgress.query.filter_by(
@@ -613,7 +873,7 @@ def annotate(model_name):
         db.session.commit()
     
     # Get total utterances for this model (only sessions with audio present)
-    total_utterances = len(get_visible_utterances(app, model_name))
+    total_utterances = len(get_visible_utterances(app, model_name, session['annotator_id']))
     
     # Get annotation stats for this user and model
     total_annotations = Annotation.query.filter_by(
@@ -624,6 +884,8 @@ def annotate(model_name):
     return render_template(
         'annotate.html',
         model_name=model_name,
+        model_alias=model_alias_map(session['annotator_id'])[model_name]['alias'] if model_name in ASSIGNED_MODELS else None,
+        model_label=model_alias_map(session['annotator_id'])[model_name]['label'] if model_name in ASSIGNED_MODELS else None,
         free_navigation=model_name in SUBSET_MODELS,
         current_index=progress.current_utterance_index if progress else 0,
         total_utterances=total_utterances,
@@ -635,12 +897,21 @@ def annotate(model_name):
 # API ENDPOINTS
 # ============================================================================
 
+def _blind(d, model_name):
+    if model_name in ASSIGNED_MODELS:
+        d.pop('model_name', None)
+        md = d.get('metadata')
+        if isinstance(md, dict):
+            d['metadata'] = {k: v for k, v in md.items() if k not in ('model', 'wer')}
+    return d
+
+
 @app.route('/api/utterances/<model_name>')
 @login_required
 def get_utterances(model_name):
     """Get all utterances for a specific model (only sessions with audio present)."""
     utterances = get_visible_utterances(app, model_name)
-    return jsonify([utt.to_dict() for utt in utterances])
+    return jsonify([_blind(utt.to_dict(), model_name) for utt in utterances])
 
 
 @app.route('/api/utterance/<model_name>/<int:index>')
@@ -649,7 +920,7 @@ def get_utterance_by_index(model_name, index):
     """Get utterance by index for a specific model (only sessions with audio present)."""
     utterances = get_visible_utterances(app, model_name)
     if 0 <= index < len(utterances):
-        return jsonify(utterances[index].to_dict())
+        return jsonify(_blind(utterances[index].to_dict(), model_name))
     return jsonify({'error': 'Index out of range'}), 404
 
 
@@ -715,7 +986,11 @@ def handle_annotations(model_name):
             annotator_id=session['annotator_id'],
             model_name=model_name
         ).all()
-        return jsonify([ann.to_dict() for ann in annotations])
+        out = [ann.to_dict() for ann in annotations]
+        if model_name in ASSIGNED_MODELS:
+            for o in out:
+                o.pop('modelName', None)
+        return jsonify(out)
     
     elif request.method == 'POST':
         # Save new annotation
@@ -726,6 +1001,8 @@ def handle_annotations(model_name):
             error_id = data.get('errorId')
             if not error_id:
                 return jsonify({'error': 'error_id is required'}), 400
+            if model_name in ASSIGNED_MODELS and data.get('utteranceId') not in assigned_utterance_ids(model_name, session['annotator_id']):
+                return jsonify({'error': 'This session is not assigned to you'}), 403
             
             # Upsert annotation using error_id as unique identifier
             existing = Annotation.query.filter_by(
